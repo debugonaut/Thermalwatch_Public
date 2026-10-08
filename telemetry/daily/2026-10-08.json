@@ -2,8 +2,8 @@
   "date": "2026-10-08",
   "site": "https://sih26ekaant.web.app",
   "source_repository": "Vex-15/SIH26",
-  "runs_observed_to_checkpoint": 1,
-  "runs_succeeded_to_checkpoint": 1,
+  "runs_observed_to_checkpoint": 2,
+  "runs_succeeded_to_checkpoint": 2,
   "checkpoints": [
     {
       "checkpoint": 1,
@@ -15,6 +15,18 @@
       "started_at_utc": "2026-10-08T06:11:46Z",
       "completed_at_utc": "2026-10-08T06:15:50Z",
       "completed_at_ist": "2026-10-08T11:45:50+05:30",
+      "duration_seconds": 244
+    },
+    {
+      "checkpoint": 2,
+      "run_id": 37785766375,
+      "run_number": 29,
+      "workflow": "Live Cycle",
+      "event": "schedule",
+      "conclusion": "success",
+      "started_at_utc": "2026-10-08T13:37:05Z",
+      "completed_at_utc": "2026-10-08T13:41:09Z",
+      "completed_at_ist": "2026-10-08T19:11:09+05:30",
       "duration_seconds": 244
     }
   ]
