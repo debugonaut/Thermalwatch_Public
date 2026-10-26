@@ -2,8 +2,8 @@
   "date": "2026-10-26",
   "site": "https://sih26ekaant.web.app",
   "source_repository": "debugonaut/Thermalwatch_Public",
-  "runs_observed_to_checkpoint": 19,
-  "runs_succeeded_to_checkpoint": 10,
+  "runs_observed_to_checkpoint": 28,
+  "runs_succeeded_to_checkpoint": 17,
   "checkpoints": [
     {
       "checkpoint": 1,
@@ -28,6 +28,18 @@
       "completed_at_utc": "2026-10-26T16:53:26Z",
       "completed_at_ist": "2026-10-26T22:23:26+05:30",
       "duration_seconds": 429
+    },
+    {
+      "checkpoint": 3,
+      "run_id": 40374392349,
+      "run_number": 24,
+      "workflow": "Live cycle",
+      "event": "workflow_dispatch",
+      "conclusion": "success",
+      "started_at_utc": "2026-10-26T18:03:54Z",
+      "completed_at_utc": "2026-10-26T18:23:50Z",
+      "completed_at_ist": "2026-10-26T23:53:50+05:30",
+      "duration_seconds": 1196
     }
   ]
 }
