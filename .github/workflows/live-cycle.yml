@@ -384,7 +384,7 @@ jobs:
           SEARCH='Live site stopped answering in:title'
           RUN_URL="$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID"
           existing=$(gh issue list --repo "$REPO" --state open --search "$SEARCH" --json number --jq '.[0].number // empty')
-          BODY="https://sih26ekaant.web.app did not answer the health probe at $(date -u +%FT%TZ). On Spark this is what the spent monthly Hosting transfer quota looks like from the outside - it clears when the quota resets on the 1st. Probe run: $RUN_URL"
+          BODY="https://sih26ekaant.web.app did not answer the health probe at $(date -u +%FT%TZ). On Spark the Hosting transfer allowance is 360 MB per day and resets at midnight Pacific, so a spent quota looks like this from the outside and clears overnight. Check today's data transfer in the Firebase console (Usage and billing) before assuming a quota: if it is well under 360 MB then this is a deploy or feed failure instead. Probe run: $RUN_URL"
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$REPO" --body "Still dark at $(date -u +%FT%TZ). Probe run: $RUN_URL"
             echo "commented on issue #$existing"
