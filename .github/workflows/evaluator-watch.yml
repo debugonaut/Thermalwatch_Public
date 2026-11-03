@@ -1,0 +1,317 @@
+# Watch for someone outside the team looking at the live site.
+#
+# The site already records every page load in Firestore (site_visits). This job
+# reads the last few hours of those records, stitches them into sessions, and
+# files a GitHub issue when one looks like an outside reviewer rather than a
+# teammate, a crawler, or a reload. GitHub issues are the delivery channel
+# because they email the repository watchers with no extra service, key, or
+# billing account - the project is on Spark, so there is no server to run a
+# trigger on.
+#
+# What counts as a hit (see the scoring block below):
+#   * any visit on an institutional network (NTRO/NIC/BSNL/ministry/etc.)
+#   * a Delhi/NCR visitor that either uses a desktop or comes back more than once
+#   * a desktop visitor from anywhere outside Pune who stays or returns
+#   * a desktop visitor whose location lookup was blocked, if they stay or return
+#
+# Everything else - the team's own Pune traffic, datacentre and crawler
+# traffic, single anonymous hits - is counted but not reported.
+#
+# The issue stays open until it is closed by hand; new findings are appended as
+# comments rather than opening a second issue. Read the "Loads" and "Minutes"
+# columns before believing a hit: five loads of "/" in four minutes from a phone
+# is a shared link being tapped, not an evaluation.
+
+name: Evaluator watch
+
+on:
+  schedule:
+    # Every 20 minutes. Each run looks back three hours, so a delayed or dropped
+    # fire cannot create a gap.
+    - cron: '*/20 * * * *'
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: 'How far back to look, in hours'
+        required: false
+        default: '3'
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: evaluator-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Authenticate to Firestore
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          test -n "$FIREBASE_SERVICE_ACCOUNT" || { echo "::error::FIREBASE_SERVICE_ACCOUNT secret is empty"; exit 1; }
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$RUNNER_TEMP/sa.json"
+          gcloud auth activate-service-account --key-file "$RUNNER_TEMP/sa.json" --quiet
+          TOKEN=$(gcloud auth print-access-token)
+          echo "::add-mask::$TOKEN"
+          echo "GOOGLE_OAUTH_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: Score recent visits
+        id: score
+        env:
+          LOOKBACK_HOURS: ${{ inputs.hours || '3' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, re, sys, urllib.request
+          from collections import defaultdict
+          from datetime import datetime, timedelta, timezone
+
+          PROJECT = "thermalwatch-india-3591"
+          QUERY_URL = (f"https://firestore.googleapis.com/v1/projects/{PROJECT}"
+                       "/databases/(default)/documents:runQuery")
+          SESSION_GAP_MIN = 30
+          WINDOW_HOURS = float(os.environ.get("LOOKBACK_HOURS") or 3)
+          IST = timezone(timedelta(hours=5, minutes=30))
+
+          # Datacentre / automation networks: never a person.
+          BOT_ORGS = ("google", "cloudflare", "amazon", "aws", "microsoft", "azure",
+                      "digitalocean", "hetzner", "ovh", "linode", "contabo", "m247",
+                      "datacamp", "leaseweb", "choopa", "vultr", "oracle", "alibaba",
+                      "tencent", "fastly", "akamai")
+          BOT_UA = ("bot", "crawler", "spider", "headless", "python-requests", "curl/",
+                    "wget", "facebookexternalhit", "slackbot", "telegrambot", "preview",
+                    "freebuff", "playwright", "puppeteer", "lighthouse")
+
+          # Word boundaries matter: a plain "nic" substring matches "Communications",
+          # which turned every Pune ISP visit into an institutional hit.
+          INSTITUTIONAL = re.compile(r"\b(ntro|nic|gov|bsnl|drdo|isro|ministry|defence|"
+                                     r"defense|mha|meity|cdac|stpi|aiims|csir|"
+                                     r"national informatics|government)\b")
+          NCR_CITIES = ("new delhi", "delhi", "noida", "gurugram", "gurgaon", "ghaziabad",
+                        "faridabad", "greater noida", "dwarka")
+          NCR_REGIONS = ("delhi", "nct of delhi", "haryana")
+          HOME_CITIES = ("pune", "pimpri", "chinchwad", "mumbai", "kolhapur", "solapur",
+                         "sambhajinagar", "aurangabad", "nashik", "satara", "sangli",
+                         "badlapur", "achalpur", "kopargaon", "pulgaon", "manwat")
+
+
+          def val(doc, key):
+              field = doc.get("fields", {}).get(key)
+              return str(next(iter(field.values()))) if field else ""
+
+
+          def parse(iso):
+              return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+
+          def fetch(since_iso, token):
+              body = {"structuredQuery": {
+                  "from": [{"collectionId": "site_visits"}],
+                  "select": {"fields": [
+                      {"fieldPath": "recordedAtIso"}, {"fieldPath": "isTeam"},
+                      {"fieldPath": "city"}, {"fieldPath": "region"},
+                      {"fieldPath": "country"}, {"fieldPath": "org"},
+                      {"fieldPath": "userAgent"}, {"fieldPath": "path"},
+                      {"fieldPath": "referrer"}, {"fieldPath": "ip"}]},
+                  "where": {"fieldFilter": {
+                      "field": {"fieldPath": "recordedAtIso"},
+                      "op": "GREATER_THAN_OR_EQUAL", "value": {"stringValue": since_iso}}},
+                  "orderBy": [{"field": {"fieldPath": "recordedAtIso"},
+                               "direction": "ASCENDING"}],
+                  "limit": 900}}
+              req = urllib.request.Request(
+                  QUERY_URL, data=json.dumps(body).encode(),
+                  headers={"Authorization": f"Bearer {token}",
+                           "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  return [row["document"] for row in json.load(resp) if "document" in row]
+
+
+          def stitch(docs):
+              buckets = defaultdict(list)
+              for doc in docs:
+                  buckets[(val(doc, "ip"), val(doc, "userAgent"))].append(doc)
+              sessions = []
+              for rows in buckets.values():
+                  rows.sort(key=lambda d: val(d, "recordedAtIso"))
+                  current = [rows[0]]
+                  for row in rows[1:]:
+                      gap = parse(val(row, "recordedAtIso")) - parse(val(current[-1], "recordedAtIso"))
+                      if gap <= timedelta(minutes=SESSION_GAP_MIN):
+                          current.append(row)
+                      else:
+                          sessions.append(current)
+                          current = [row]
+                  sessions.append(current)
+              return sessions
+
+
+          def classify(rows):
+              first = rows[0]
+              city, region = val(first, "city").lower(), val(first, "region").lower()
+              org, ua = val(first, "org"), val(first, "userAgent")
+              paths = {val(r, "path") for r in rows}
+              visits = len(rows)
+              span = (parse(val(rows[-1], "recordedAtIso"))
+                      - parse(val(first, "recordedAtIso"))).total_seconds() / 60
+
+              if val(first, "isTeam").lower() == "true":
+                  return None
+              if any(b in org.lower() for b in BOT_ORGS):
+                  return None
+              if any(b in ua.lower() for b in BOT_UA):
+                  return None
+
+              desktop = (("windows nt" in ua.lower() or "macintosh" in ua.lower()
+                          or "x11; linux" in ua.lower()) and "mobile" not in ua.lower())
+              institutional = bool(INSTITUTIONAL.search(org.lower()))
+              ncr = city in NCR_CITIES or region in NCR_REGIONS
+              home = city in HOME_CITIES or region == "maharashtra"
+              located = bool(city or region)
+              # This is a single-page app, so paths rarely change during a visit.
+              depth = len(paths) >= 2 or visits >= 3 or span >= 3
+
+              if institutional:
+                  tier, reason = "high", "institutional network"
+              elif ncr and (desktop or depth):
+                  tier, reason = "high", "Delhi/NCR visitor"
+              elif desktop and located and not home and depth:
+                  tier, reason = "high", "desktop visitor outside Pune"
+              elif ncr:
+                  tier, reason = "medium", "Delhi/NCR visitor"
+              elif desktop and located and not home:
+                  tier, reason = "medium", "desktop visitor outside Pune"
+              elif desktop and not located and depth:
+                  tier, reason = "medium", "desktop, location lookup blocked"
+              else:
+                  return None
+
+              return {
+                  "tier": tier, "reason": reason,
+                  "first_seen": val(first, "recordedAtIso"),
+                  "last_seen": val(rows[-1], "recordedAtIso"),
+                  "city": val(first, "city"), "region": val(first, "region"),
+                  "country": val(first, "country"), "org": org,
+                  "visits": visits, "minutes": round(span, 1),
+                  "paths": sorted(paths), "desktop": desktop,
+                  "referrer": val(first, "referrer"), "ua": ua[:130],
+                  # De-duplication key for overlapping runs. Hashed so a public
+                  # issue never carries a visitor's IP address.
+                  "key": hashlib.sha256(
+                      f"{val(first, 'ip')}|{ua}|{val(first, 'recordedAtIso')[:16]}"
+                      .encode()).hexdigest()[:16],
+              }
+
+
+          def render(findings):
+              lines = ["| When (IST) | Tier | Where | Network | Loads | Minutes | Device | Why |",
+                       "|---|---|---|---|---|---|---|---|"]
+              for f in findings:
+                  when = parse(f["first_seen"]).astimezone(IST).strftime("%d %b %H:%M")
+                  where = ", ".join(p for p in (f["city"], f["region"], f["country"]) if p) or "location blocked"
+                  device = "desktop" if f["desktop"] else "mobile"
+                  lines.append(f"| {when} | {f['tier']} | {where} | {f['org'] or '-'} | "
+                               f"{f['visits']} | {f['minutes']} | {device} | {f['reason']} |")
+              lines.append("")
+              lines.append("<details><summary>User agents</summary>")
+              lines.append("")
+              for f in findings:
+                  lines.append(f"- `{f['ua']}`")
+              lines.append("")
+              lines.append("</details>")
+              return "\n".join(lines)
+
+
+          since = (datetime.now(timezone.utc)
+                   - timedelta(hours=WINDOW_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+          token = os.environ.get("GOOGLE_OAUTH_TOKEN") or ""
+          if not token:
+              sys.exit("GOOGLE_OAUTH_TOKEN is not set")
+
+          docs = fetch(since, token)
+          findings = [f for f in (classify(rows) for rows in stitch(docs)) if f]
+          findings.sort(key=lambda f: ({"high": 0, "medium": 1}[f["tier"]], f["first_seen"]))
+          high = [f for f in findings if f["tier"] == "high"]
+
+          with open(os.environ["RUNNER_TEMP"] + "/findings.json", "w") as fh:
+              json.dump(findings, fh)
+          with open(os.environ["RUNNER_TEMP"] + "/report.md", "w") as fh:
+              fh.write(render(findings))
+
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a") as fh:
+              fh.write(f"high={len(high)}\n")
+              fh.write(f"records={len(docs)}\n")
+              fh.write("keys=" + ",".join(f["key"] for f in high) + "\n")
+
+          print(f"{len(docs)} records, {len(findings)} flagged, {len(high)} high")
+          print(open(os.environ["RUNNER_TEMP"] + "/report.md").read())
+          PY
+
+      - name: File or refresh the alert
+        if: steps.score.outputs.high != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NEW_KEYS: ${{ steps.score.outputs.keys }}
+        run: |
+          set -euo pipefail
+          TITLE='Possible outside visitor on the live site'
+          REPORT="$RUNNER_TEMP/report.md"
+          RUN_URL="$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID"
+
+          existing=$(gh issue list --repo "$REPO" --state open \
+            --search "Possible outside visitor in:title" \
+            --json number,body --jq '.[0] // empty')
+
+          if [ -z "$existing" ]; then
+            body=$(printf '%s\n\n%s\n\n%s\n\n%s\n' \
+              "A visit pattern that looks like an outside reviewer, not the team or a crawler." \
+              "$(cat "$REPORT")" \
+              "This issue stays open until you close it. New findings are appended as comments." \
+              "<!-- seen: $NEW_KEYS -->")
+            gh issue create --repo "$REPO" --title "$TITLE" --body "$body"
+            echo "opened the alert issue"
+            exit 0
+          fi
+
+          number=$(printf '%s' "$existing" | jq -r '.number')
+          seen=$(printf '%s' "$existing" | jq -r '.body' | grep -o '<!-- seen: [^>]*-->' | sed -e 's/<!-- seen: //' -e 's/ *-->//' || true)
+          # Only comment when at least one session key is new; overlapping runs
+          # look back three hours and would otherwise repeat themselves.
+          fresh=0
+          IFS=',' read -ra keys <<< "${NEW_KEYS:-}"
+          for key in "${keys[@]}"; do
+            [ -z "$key" ] && continue
+            case ",$seen," in
+              *",$key,"*) ;;
+              *) fresh=1 ;;
+            esac
+          done
+          if [ "$fresh" -eq 0 ]; then
+            echo "already reported; nothing new"
+            exit 0
+          fi
+
+          gh issue comment "$number" --repo "$REPO" \
+            --body "$(printf '%s\n\n%s\n\nProbe run: %s' "New finding at $(date -u +%FT%TZ)Z." "$(cat "$REPORT")" "$RUN_URL")"
+          merged=$(printf '%s,%s' "$seen" "$NEW_KEYS" | tr ',' '\n' | grep -v '^$' | sort -u | paste -sd, - || true)
+          gh issue edit "$number" --repo "$REPO" \
+            --body "$(printf '%s\n\n%s\n\nThis issue stays open until you close it. New findings are appended as comments.\n\n<!-- seen: %s -->' "A visit pattern that looks like an outside reviewer, not the team or a crawler." "$(cat "$REPORT")" "$merged")"
+          echo "commented on issue #$number"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Evaluator watch"
+            echo "- records read: ${{ steps.score.outputs.records || 'n/a' }}"
+            echo "- high-confidence hits: ${{ steps.score.outputs.high || '0' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
