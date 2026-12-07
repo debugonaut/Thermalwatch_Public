@@ -343,6 +343,176 @@ jobs:
             echo "::warning::could not write live-state.tar.gz back to $CORE_REPO — the next run will start from the seed"
           fi
 
+      - name: Record daily telemetry
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLIC_REPO: ${{ github.repository }}
+          SITE_URL: https://sih26ekaant.web.app
+        run: |
+          set -euo pipefail
+          TELEM_DIR="$RUNNER_TEMP/public_telemetry"
+          rm -rf "$TELEM_DIR"
+          git clone -q --depth 1 --branch main "https://github.com/${PUBLIC_REPO}.git" "$TELEM_DIR"
+          B64_AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git -C "$TELEM_DIR" config http.https://github.com/.extraheader "AUTHORIZATION: basic ${B64_AUTH}"
+          python3 - "$GITHUB_WORKSPACE" "$TELEM_DIR" <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          from datetime import datetime, timedelta, timezone
+
+          ws = pathlib.Path(sys.argv[1])
+          repo = pathlib.Path(sys.argv[2])
+
+          IST = timezone(timedelta(hours=5, minutes=30))
+          now_utc = datetime.now(timezone.utc)
+          now_ist = now_utc.astimezone(IST)
+          day_ist = now_ist.strftime("%Y-%m-%d")
+          utc_hhmm = now_utc.strftime("%H:%M")
+
+          daily_path = repo / "telemetry" / "daily" / f"{day_ist}.json"
+          index_path = repo / "telemetry" / "index.json"
+          daily_path.parent.mkdir(parents=True, exist_ok=True)
+
+          run_id = int(os.environ.get("GITHUB_RUN_ID", "0"))
+          run_number = int(os.environ.get("GITHUB_RUN_NUMBER", "0"))
+          workflow = os.environ.get("GITHUB_WORKFLOW", "Live cycle")
+          event = os.environ.get("GITHUB_EVENT_NAME", "schedule")
+          public_repo = os.environ.get("PUBLIC_REPO", "debugonaut/Thermalwatch_Public")
+          site_url = os.environ.get("SITE_URL", "https://sih26ekaant.web.app")
+
+          if daily_path.exists():
+              doc = json.loads(daily_path.read_text(encoding="utf-8"))
+          else:
+              doc = {
+                  "date": day_ist,
+                  "site": site_url,
+                  "source_repository": public_repo,
+                  "runs_observed_to_checkpoint": 0,
+                  "runs_succeeded_to_checkpoint": 0,
+                  "checkpoints": [],
+              }
+
+          checkpoints = doc.setdefault("checkpoints", [])
+          if any(cp.get("run_id") == run_id for cp in checkpoints):
+              print(f"Telemetry run {run_id} already recorded for {day_ist}; skipping.")
+              sys.exit(0)
+
+          # Target 1-4 evenly spaced telemetry commits/day (never >5 including any manual commits)
+          if len(checkpoints) >= 4:
+              print(f"Daily telemetry cap (4) already reached for {day_ist}; skipping.")
+              sys.exit(0)
+
+          if checkpoints:
+              if not ("00:15" <= utc_hhmm <= "18:20"):
+                  print(f"Outside UTC/IST aligned window ({utc_hhmm} UTC); skipping follow-up commit.")
+                  sys.exit(0)
+              prev_ts = checkpoints[-1].get("completed_at_utc", "")
+              if prev_ts:
+                  prev_dt = datetime.fromisoformat(prev_ts.replace("Z", "+00:00"))
+                  elapsed_min = (now_utc - prev_dt).total_seconds() / 60.0
+                  if elapsed_min < 255:
+                      print(f"Only {elapsed_min:.1f}m elapsed since last checkpoint (<255m); skipping.")
+                      sys.exit(0)
+
+          def load_opt(path: pathlib.Path):
+              if not path.exists():
+                  return None
+              try:
+                  return json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  return None
+
+          health = load_opt(ws / "frontend" / "public" / "data" / "live_api" / "health.json")
+          rolling = load_opt(ws / "pipeline_output" / "live" / "rolling_state.json")
+          started_file = ws / "pipeline_output" / "live" / "cycle_started_at.txt"
+          started_utc = started_file.read_text(encoding="utf-8").strip() if started_file.exists() else None
+
+          dur_s = None
+          if started_utc:
+              try:
+                  dur_s = max(0, int((now_utc - datetime.fromisoformat(started_utc.replace("Z", "+00:00"))).total_seconds()))
+              except ValueError:
+                  dur_s = None
+
+          idx = len(checkpoints) + 1
+          cp = {
+              "checkpoint": idx,
+              "run_id": run_id,
+              "run_number": run_number,
+              "workflow": workflow,
+              "event": event,
+              "conclusion": "success",
+              "started_at_utc": started_utc or now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "completed_at_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "completed_at_ist": now_ist.strftime("%Y-%m-%dT%H:%M:%S+05:30"),
+          }
+          if dur_s is not None:
+              cp["duration_seconds"] = dur_s
+          if health:
+              cp["health"] = {
+                  "cycle_generated_at_utc": health.get("cycle_generated_at_utc"),
+                  "archive": health.get("archive"),
+                  "feed": health.get("feed"),
+              }
+          if rolling:
+              cp["rolling_state"] = {
+                  "ingested_at_utc": rolling.get("ingested_at_utc"),
+                  "fetched": rolling.get("fetched"),
+                  "scored": rolling.get("scored"),
+                  "classified": rolling.get("classified"),
+                  "abstained": rolling.get("abstained"),
+                  "per_product": rolling.get("per_product"),
+              }
+
+          checkpoints.append(cp)
+          doc["runs_observed_to_checkpoint"] = max(doc.get("runs_observed_to_checkpoint", 0), len(checkpoints))
+          doc["runs_succeeded_to_checkpoint"] = max(doc.get("runs_succeeded_to_checkpoint", 0), len(checkpoints))
+          daily_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+          idx_doc = load_opt(index_path) or {}
+          days_tracked = len(list((repo / "telemetry" / "daily").glob("*.json")))
+          idx_doc.update({
+              "site": site_url,
+              "tracking_since": idx_doc.get("tracking_since", "2026-10-01"),
+              "latest_date": day_ist,
+              "latest_run_id": run_id,
+              "latest_source_repository": public_repo,
+              "latest_completed_at_utc": cp["completed_at_utc"],
+              "days_tracked": days_tracked,
+              "total_checkpoints": int(idx_doc.get("total_checkpoints", 0)) + 1,
+          })
+          index_path.write_text(json.dumps(idx_doc, indent=2) + "\n", encoding="utf-8")
+
+          git_ts = now_ist.strftime("%Y-%m-%dT%H:%M:%S+05:30")
+          env = os.environ.copy()
+          env["GIT_AUTHOR_NAME"] = "Aadesh"
+          env["GIT_AUTHOR_EMAIL"] = "aadeshkhande9202@gmail.com"
+          env["GIT_COMMITTER_NAME"] = "Aadesh"
+          env["GIT_COMMITTER_EMAIL"] = "aadeshkhande9202@gmail.com"
+          env["GIT_AUTHOR_DATE"] = git_ts
+          env["GIT_COMMITTER_DATE"] = git_ts
+
+          detail = f", {rolling['scored']} scored" if rolling and rolling.get("scored") is not None else ""
+          msg = f"telemetry(live-cycle): {day_ist} checkpoint {idx} (run {run_id}, ok{detail})"
+
+          subprocess.run(
+              ["git", "-C", str(repo), "add", str(daily_path.relative_to(repo)), str(index_path.relative_to(repo))],
+              check=True,
+          )
+          subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", msg], env=env, check=True)
+          try:
+              subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "main"], check=True)
+          except subprocess.CalledProcessError:
+              subprocess.run(["git", "-C", str(repo), "pull", "--rebase", "-q", "origin", "main"], check=True)
+              subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "main"], check=True)
+          print(f"Pushed telemetry commit: {msg}")
+          PY
+
       - name: Report
         run: |
           echo "### Live cycle published" >> "$GITHUB_STEP_SUMMARY"
