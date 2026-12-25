@@ -1,0 +1,50 @@
+{
+  "date": "2026-12-26",
+  "site": "https://sih26ekaant.web.app",
+  "source_repository": "debugonaut/Thermalwatch_Public",
+  "runs_observed_to_checkpoint": 1,
+  "runs_succeeded_to_checkpoint": 1,
+  "checkpoints": [
+    {
+      "checkpoint": 1,
+      "run_id": 51825486146,
+      "run_number": 4101,
+      "workflow": "Live cycle",
+      "event": "workflow_dispatch",
+      "conclusion": "success",
+      "started_at_utc": "2026-12-25T18:46:47Z",
+      "completed_at_utc": "2026-12-25T18:49:02Z",
+      "completed_at_ist": "2026-12-26T00:19:02+05:30",
+      "duration_seconds": 135,
+      "health": {
+        "cycle_generated_at_utc": "2026-12-25T18:48:52.591658+00:00",
+        "archive": {
+          "detections": 1134622,
+          "first_date": "2026-01-01",
+          "last_date": "2026-12-25"
+        },
+        "feed": {
+          "detections": 110617,
+          "feed_lag_hours": 4.17,
+          "last_observation_utc": "2026-12-25T14:38:34.698000+00:00"
+        }
+      },
+      "rolling_state": {
+        "ingested_at_utc": "2026-12-25T18:47:54.582507+00:00",
+        "fetched": 9652,
+        "scored": 9652,
+        "classified": 9039,
+        "abstained": 230,
+        "per_product": {
+          "MODIS_NRT": 444,
+          "MODIS_SP": 0,
+          "VIIRS_NOAA20_NRT": 5397,
+          "VIIRS_NOAA20_SP": 0,
+          "VIIRS_NOAA21_NRT": 4747,
+          "VIIRS_SNPP_NRT": 0,
+          "VIIRS_SNPP_SP": 0
+        }
+      }
+    }
+  ]
+}
